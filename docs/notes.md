@@ -230,6 +230,162 @@ Before launching, the C++ launcher should:
 
 Compare against PyTorch: `torch.testing.assert_close(_core.add(a, b), a + b)`. Test sizes that are **not multiples of 256** (1, 255, 257, a big odd number). Those exercise the bounds check and the round-up block count, which is exactly where off-by-one bugs live.
 
+### Your results (Dec 1, 2026)
+
+- **Build:** 36 s, no warnings. Output: `nanoserve/_core.cpython-314-x86_64-linux-gnu.so`.
+- **Smoke test:** `_core.add(ones(3), ones(3))` → `tensor([2., 2., 2.], device='cuda:0')`.
+- **Tests:** 11/11 passed in about 1.5 s.
+
+**Why the build takes 36 s for 100 lines:** almost all of that time is the compiler reading PyTorch's headers. `#include <torch/extension.h>` pulls in hundreds of thousands of lines of C++, and nvcc has to process them for the `.cu` file. Your own code is a tiny fraction. That's why ninja's "only rebuild what changed" matters: as `csrc/` grows, editing one file only recompiles that file.
+
+### Things in the code that the earlier notes didn't cover
+
+**The empty-tensor case (`n == 0`).** With 0 elements, `(0 + 255) / 256 = 0` blocks, and launching a kernel with 0 blocks is a CUDA *error*, not a no-op. So the launcher returns early. The `test_add_matches_torch[0]` test covers this. It's a good example of the bugs that edge-case tests catch.
+
+**Streams.** A **stream** is a queue of GPU work. Everything in one stream runs in order, while separate streams can run at the same time. PyTorch puts its ops on the "current stream". The launcher gets that stream with `at::cuda::getCurrentCUDAStream()` and launches the kernel on it (the 4th thing inside `<<< >>>`). That way the kernel always runs after the PyTorch op that produced `a` and `b`, and before anything that reads `out`. It makes no difference today, but in M8 you'll use several streams to overlap work. A kernel on the wrong stream is then a race condition: it can read data before it's finished being written.
+
+**Why returning `out` right after an async launch is safe.** When `add()` returns, the GPU may not have finished adding. That's fine: anything that reads `out` later (printing it, `a + b`, `assert_close`) is queued on the same stream, so it waits its turn. Printing a tensor copies it to the CPU, and that copy waits for the GPU. This is the same async idea as in `check_gpu.py`'s `sync_demo()`.
+
+**`TORCH_EXTENSION_NAME`.** In `bindings.cpp`, `PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)` names the module. `setup.py` says `nanoserve._core`, and PyTorch's build passes `_core` to the compiler as that name. It has to match the `.so` filename, or Python says `dynamic module does not define module export function`.
+
+**`.contiguous()` in action.** `x.t()` (transpose) doesn't move any data. It just changes the *strides*: how far to jump in memory to reach the next row or column. Our kernel assumes element `i` is at `start + i`, which isn't true for a transposed view.
+
+**Correction (Dec 3):** the first version of `test_add_non_contiguous` couldn't catch a missing `.contiguous()`. It transposed both `a` and `b`, so their numbers were out of order in the same way. The kernel still paired up the right numbers, and all 11 tests passed with `.contiguous()` deleted. Now only `a` is transposed, so the orders don't match and the test fails if `.contiguous()` is missing. **Lesson:** to trust a test, break the code on purpose and check that the test fails.
+
+**`pytest.ini`.** Plain `pytest` adds `tests/` to Python's import path, but not the project folder, so `import nanoserve` would fail. `pythonpath = .` fixes that. (`python -m pytest` adds the current folder automatically, which is why some guides use it.)
+
+**`TORCH_CHECK` errors become Python `RuntimeError`s.** PyTorch catches the C++ exception at the pybind11 boundary and re-raises it in Python. The `test_rejects_*` tests check this with `pytest.raises(RuntimeError, match="...")`.
+
+### Exercise: add `scale(x, k)` without looking
+
+Close `add_kernel.cu`, then:
+1. Write `csrc/scale_kernel.cu` with a kernel that computes `out[i] = x[i] * k`, where `k` is a `float` argument, plus a launcher with input checks.
+2. Declare it in `bindings.cpp` and add an `m.def("scale", ...)` line.
+3. Add the new file to `sources` in `setup.py`.
+4. Write `tests/test_scale.py` using the same sizes as the add test.
+5. Rebuild and run `pytest`.
+
+If you get stuck, note *where* (which step, which error) before looking. That's the gap to study.
+
+Bonus: what happens if you change `threads` to 2048? (Hint: the max is 1024 threads per block. Which line catches it?)
+
+---
+
+## Phase 0, part 3: measuring speed
+
+**Goal:** build a fair speed test. `bench/workloads.py` makes the requests. `bench/harness.py` times them.
+
+### What an engine does with a request
+
+A **token** is a small piece of text, often a word or part of a word. The model sees each token as a number, called its id.
+
+A request has two parts: a prompt (a list of token ids) and how many new tokens to make. The engine reads the whole prompt first, then makes new tokens one at a time.
+
+### The workload
+
+- **Same requests every time.** If the requests changed between tests, I couldn't tell whether a speedup came from my code or from easier requests.
+- **Seed.** A computer's "random" numbers come from a formula. The seed is its starting point, so the same seed gives the same numbers.
+- **My own generator.** `random.Random(seed)` makes a private generator. The shared one can be moved forward by any other code, which would change my numbers.
+- **More short requests than long ones.** I pick lengths on a log scale. This makes 32 to 64 as likely as 512 to 1024, because both are a doubling. Prompt lengths end up with a middle value near 181. Without the log it would be about 528.
+
+### The four numbers
+
+| Name | What it tells me | What the user feels |
+|---|---|---|
+| TTFT (time to first token) | How long until the first token | "Is it working?" |
+| TPOT (time per output token) | Average wait for each token after the first | How fast the text appears |
+| Latency | Total time for one request | How long until it's done |
+| Tokens/s | Tokens made per second, over the whole workload | How much work the GPU gets done |
+
+Example: the first token comes at 0.1 s and the 11th and last at 1.1 s. TTFT = 0.1 s and latency = 1.1 s. TPOT = (1.1 - 0.1) / 10 = 0.1 s. I divide by 10, not 11, because there are 10 gaps after the first token.
+
+### p50 and p99
+
+- **p50** is the middle value: half the requests were faster.
+- **p99** is the slow end: 99% of requests were at least this fast.
+
+An average can hide problems. If 98 requests take 1 s and 2 take 30 s, the average is about 1.6 s, which looks fine. p99 is 30 s, so it shows the problem.
+
+p99 needs lots of requests. With only 20, it's nearly the same as the slowest one.
+
+### How to time fairly
+
+- **Wait for the GPU** (`sync()`). Python hands work to the GPU and moves on. If I stop the clock without waiting, I only time the handing over.
+- **Sync before starting too.** Otherwise leftover work from the last request counts against this one.
+- **Warm up.** The first runs are slow because things are being set up, so I throw them away.
+- **Run it several times and use the median.** One odd run can't spoil a median.
+- **Check the token count.** An engine that stops early did less work, so it looks faster than it is.
+
+### Callbacks
+
+`on_token` is a **callback**: a function I hand to another function, for it to call later. The engine calls it each time a token is ready, and mine writes down the time. The harness doesn't need to know how the engine works, so it can time Hugging Face and my own engine.
+
+---
+
+## Phase 0, part 4: looking inside Hugging Face
+
+**Goal:** use Nsight Systems to see what the GPU does while Hugging Face makes text. Nsight records when each GPU job (kernel) started and ended. The script is `bench/trace_hf.py`.
+
+### Two stages
+
+- **Prefill:** read the whole prompt at once and make the first token.
+- **Decode:** make one more token. This repeats until the answer is done.
+
+### What I found (Dec 3, 2026; prompt of 512 tokens, 32 new tokens)
+
+| | Prefill | One decode step (median) |
+|---|---|---|
+| Total time | 30.0 ms | 25.5 ms |
+| GPU busy | 17.2 ms (57%) | 6.2 ms (24%) |
+| Kernels launched | 1,002 | 1,017 |
+
+**In decode, the GPU sits idle about three quarters of the time.** Most kernels are tiny (the middle one takes 1.5 millionths of a second). Python can't launch them fast enough, so the GPU keeps waiting for work.
+
+Recording slows things down a little. Without it, a decode step took about 21.6 ms in a short trial, so the GPU was probably busy closer to 29% of the time.
+
+### Where the GPU time goes in decode
+
+- **57%: 168 matrix multiplies.** That's 24 layers x 7 each: 4 in attention (Q, K, V, output) and 3 in the MLP.
+- **18%: 1 big kernel.** It's most likely the last step, which scores all 151,936 possible next tokens.
+- **14%: about 645 small elementwise kernels** (adds, multiplies and similar). They're over 60% of the launches but only 14% of the GPU time.
+- **3%: 97 kernels that join tensors.** At least 48 look like the KV cache being copied to a bigger tensor every step (24 layers x keys and values). My M3 cache sets aside the space up front, so it won't need them.
+
+### How fast could it go?
+
+To make one token, the GPU must read all the weights once: about 0.94 GB. At 225 GB/s (from `check_gpu.py`) that takes about 4.2 ms, or at most about 240 tokens/s for one request. Hugging Face got 47 in the short trial. So there's a lot of room to improve.
+
+### What this means for my engine
+
+- **Launch fewer kernels.** Fusing small steps into one kernel helps (M7 and the compiler track).
+- **Batch requests.** Launching a kernel costs the CPU about the same for 1 request or 32, so batching shares that cost (M4).
+- **Set aside the KV cache up front** (M3).
+
+---
+
+## Phase 0, part 5: the baseline
+
+**Goal:** get the numbers my own engine has to beat. I timed Hugging Face on 20 requests, one at a time, and ran the whole set 5 times.
+
+### Results (Dec 3, 2026)
+
+| | Typical (p50) | Slow end (p99) |
+|---|---|---|
+| Time to first token | 19.4 ms | 34.7 ms |
+| Time per token after that | 18.1 ms | 26.0 ms |
+| Total time for a request | 2.6 s | 9.4 s |
+
+- **Speed:** 54.5 tokens per second
+- **Most GPU memory used:** 997 MiB
+
+### What the numbers mean
+
+- **There's a lot of room to improve.** 54.5 is about 23% of the 240 tokens/s limit from part 4.
+- **The first token comes quickly. Most of the wait is for the rest.** So speeding up decode helps most when there's one request at a time.
+- **The 9.4 s at the slow end mostly comes from long answers.** Each token takes about 18 ms, so an answer with 500 tokens takes about 9 s.
+- **Memory is almost all weights.** They take about 943 MiB of the 997. One request needs very little extra, so there's plenty of space for batching later.
+
+**About the commit:** this run was saved as `1c49149-dirty`. "Dirty" means some files weren't committed, so the hash doesn't point to the code that made this result. The numbers are still fine.
+
 ---
 
 ## Glossary
@@ -254,6 +410,8 @@ Compare against PyTorch: `torch.testing.assert_close(_core.add(a, b), a + b)`. T
 | pybind11 | C++ library that connects C++ functions to Python |
 | Shared library (`.so`) | Compiled code loaded by a program at runtime |
 | SM | Streaming multiprocessor, a group of GPU cores (you have 36) |
+| Stream | A queue of GPU work; ops in one stream run in order |
+| Strides | How far to jump in memory to reach the next element along each dimension |
 | Tensor | An n-dimensional array of numbers (a matrix is a 2-D tensor) |
 | Tensor cores | GPU hardware for fast FP16/BF16 matmul |
 | VRAM | The GPU's own memory |
