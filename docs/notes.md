@@ -370,21 +370,36 @@ To make one token, the GPU must read all the weights once: about 0.94 GB. At 225
 
 | | Typical (p50) | Slow end (p99) |
 |---|---|---|
-| Time to first token | 19.4 ms | 34.7 ms |
-| Time per token after that | 18.1 ms | 26.0 ms |
-| Total time for a request | 2.6 s | 9.4 s |
+| Time to first token | 20.1 ms | 40.4 ms |
+| Time per token after that | 18.3 ms | 24.8 ms |
+| Total time for a request | 2.6 s | 9.5 s |
 
-- **Speed:** 54.5 tokens per second
+- **Speed:** 51.9 tokens per second
+- **Commit:** `86b1dcf`
 - **Most GPU memory used:** 997 MiB
 
 ### What the numbers mean
 
-- **There's a lot of room to improve.** 54.5 is about 23% of the 240 tokens/s limit from part 4.
+- **There's a lot of room to improve.** 51.9 is about 22% of the 240 tokens/s limit from part 4.
 - **The first token comes quickly. Most of the wait is for the rest.** So speeding up decode helps most when there's one request at a time.
-- **The 9.4 s at the slow end mostly comes from long answers.** Each token takes about 18 ms, so an answer with 500 tokens takes about 9 s.
+- **The 9.5 s at the slow end mostly comes from long answers.** Each token takes about 18 ms, so an answer with 500 tokens takes about 9 s.
 - **Memory is almost all weights.** They take about 943 MiB of the 997. One request needs very little extra, so there's plenty of space for batching later.
 
-**About the commit:** this run was saved as `1c49149-dirty`. "Dirty" means some files weren't committed, so the hash doesn't point to the code that made this result. The numbers are still fine.
+### Small differences are just noise
+
+I ran the same test twice. My first run wasn't committed, so I deleted its result and ran it again.
+
+| | First run | Second run | Change |
+|---|---|---|---|
+| Tokens per second | 54.5 | 51.9 | 4.7% slower |
+| Time per token (p50) | 18.07 ms | 18.26 ms | 1.0% slower |
+| Time to first token (p99) | 34.7 ms | 40.4 ms | 16% slower |
+
+The engine didn't change, so these differences are noise: the laptop's heat, other programs and so on.
+
+- **I shouldn't trust a speedup under about 5%** from a single run.
+- **p99 jumps around more than p50**, because it depends on just a few slow requests.
+- Epic Games Launcher and OMEN Command Center were open during the second run. My plan says to close them, so I'll do that next time.
 
 ---
 
