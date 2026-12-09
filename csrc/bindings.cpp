@@ -1,5 +1,4 @@
 // bindings.cpp
-//
 // The bridge to Python. pybind11 turns my C++ functions into things Python can
 // call. Whatever I register here shows up as nanoserve._core.<name>.
 //

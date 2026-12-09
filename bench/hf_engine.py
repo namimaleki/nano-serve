@@ -10,10 +10,7 @@ import torch
 from transformers import AutoModelForCausalLM
 from transformers.generation.streamers import BaseStreamer
 
-MODEL = "Qwen/Qwen2.5-0.5B"
-
-# The exact version of the model files I downloaded, so it never changes.
-REVISION = "060db6499f32faf8b98477b0a26969ef7d8b9987"
+from nanoserve.model.config import MODEL, REVISION
 
 
 class TokenStreamer(BaseStreamer):

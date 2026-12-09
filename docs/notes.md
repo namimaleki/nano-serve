@@ -352,7 +352,7 @@ Recording slows things down a little. Without it, a decode step took about 21.6 
 
 ### How fast could it go?
 
-To make one token, the GPU must read all the weights once: about 0.94 GB. At 225 GB/s (from `check_gpu.py`) that takes about 4.2 ms, or at most about 240 tokens/s for one request. Hugging Face got 47 in the short trial. So there's a lot of room to improve.
+To make one token, the GPU must read all the weights once: about 0.99 GB. At 225 GB/s (from `check_gpu.py`) that takes about 4.4 ms, or at most about 228 tokens/s for one request. Hugging Face got 47 in the short trial. So there's a lot of room to improve.
 
 ### What this means for my engine
 
@@ -380,7 +380,7 @@ To make one token, the GPU must read all the weights once: about 0.94 GB. At 225
 
 ### What the numbers mean
 
-- **There's a lot of room to improve.** 51.9 is about 22% of the 240 tokens/s limit from part 4.
+- **There's a lot of room to improve.** 51.9 is about 23% of the 228 tokens/s limit from part 4.
 - **The first token comes quickly. Most of the wait is for the rest.** So speeding up decode helps most when there's one request at a time.
 - **The 9.5 s at the slow end mostly comes from long answers.** Each token takes about 18 ms, so an answer with 500 tokens takes about 9 s.
 - **Memory is almost all weights.** They take about 943 MiB of the 997. One request needs very little extra, so there's plenty of space for batching later.
@@ -400,6 +400,196 @@ The engine didn't change, so these differences are noise: the laptop's heat, oth
 - **I shouldn't trust a speedup under about 5%** from a single run.
 - **p99 jumps around more than p50**, because it depends on just a few slow requests.
 - Epic Games Launcher and OMEN Command Center were open during the second run. My plan says to close them, so I'll do that next time.
+
+---
+
+## M1, part 1: settings and RMSNorm
+
+**Goal of M1:** build the Qwen2 transformer myself and get the same answers as Hugging Face.
+
+### The big picture
+
+1. Text is cut into tokens. Each token becomes a list of 896 numbers.
+2. The lists go through 24 layers. Each layer has the same parts, but its own weights.
+3. At the end, the model gives a score to every token that could come next.
+
+**Weights** are the numbers the model learned in training. Qwen2.5-0.5B has about 494 million. Each takes 2 bytes, so that's 0.99 GB.
+
+### The settings (`nanoserve/model/config.py`)
+
+| Setting | Value | Meaning |
+|---|---|---|
+| Layers | 24 | How many times the same set of parts repeats |
+| Hidden size | 896 | How many numbers describe each token |
+| Query heads | 14 | Attention is split into 14 heads that work side by side |
+| Key/value heads | 2 | Shared by the 14 query heads, to save memory |
+| Head dim | 64 | Numbers per head (896 / 14) |
+| MLP size | 4,864 | How wide the MLP gets in the middle |
+| Vocab size | 151,936 | How many tokens the model can score |
+
+I checked these against the shapes of the real weights, not just the settings file.
+
+### RMSNorm (`nanoserve/model/rms_norm.py`)
+
+**The problem:** numbers go through 24 layers. If each layer made them twice as big, they'd end up about 17 million times bigger (2^24).
+
+**The fix:** before each main part of a layer, scale every token back to a normal size.
+
+**RMS** (root mean square) measures how big a list of numbers is:
+1. Square each number.
+2. Take the mean.
+3. Take the square root.
+
+Example with [3, 4]:
+- The squares are 9 and 16, and their mean is 12.5.
+- The square root of 12.5 is 3.54, so RMS = 3.54.
+- Dividing by it gives [0.85, 1.13].
+
+[300, 400] gives the same answer. The size is gone, but the pattern stays.
+
+**What goes in and out:** `x` is the tokens partway through the model. Each one is a list of 896 numbers that hold what the model knows about that token so far. `out` is the same tokens, rescaled.
+
+**Where it's used:** twice in each layer (before attention and before the MLP), and once after the last layer. That's 24 x 2 + 1 = 49 times each time the model runs.
+
+Inside one layer:
+
+```
+x = x + attention(RMSNorm(x))
+x = x + mlp(RMSNorm(x))
+```
+
+The `x +` is called a **residual connection**. It keeps the original `x` and adds the new information to it. Only the copy going into attention or the MLP is rescaled.
+
+**Why I write my own:** Qwen's weights were trained with RMSNorm, so I need the same math to get the same answers. In M7 I'll replace it with one fast GPU kernel, and use this version to check it.
+
+**The learned weight:** after dividing, each of the 896 positions is multiplied by its own learned number. The model uses this to make some positions matter more.
+
+**eps** is a tiny number (0.000001) added before the square root. It stops a token of all zeros from dividing by 0.
+
+**Why use float32 inside:** squaring makes numbers much bigger. float16 only goes up to 65,504, and 300 x 300 = 90,000 doesn't fit. So I change to float32, do the math, and change back.
+
+### Python and PyTorch I need here
+
+- **`nn.Module`:** the base class for a piece of a model. `__init__` makes its weights, and `forward` does the math.
+- **`nn.Parameter`:** marks a tensor as a learned weight, so PyTorch keeps track of it.
+- **Shape `[batch, tokens, size]`:** how many prompts, how many tokens in each, and how many numbers per token.
+- **`mean(-1, keepdim=True)`:** `-1` means the last dimension, so each token gets its own mean. `keepdim=True` keeps that dimension with length 1. Without it, the shapes wouldn't line up for the division.
+
+---
+
+## M1, part 2: RoPE
+
+**The problem:** attention compares every token with the tokens before it, but on its own it can't tell what order they're in. "Dog bites man" and "man bites dog" would look the same.
+
+**The fix:** RoPE (rotary position embedding) rotates each token's numbers by an angle that depends on where the token is. Token 0 isn't rotated, token 1 a little, token 2 a bit more, and so on.
+
+### What goes in and out
+
+- `positions`: where each token is in the text (0, 1, 2, ...). Shape `[batch, tokens]`.
+- `x`: the queries or keys, 64 numbers per attention head. Shape `[batch, heads, tokens, 64]`.
+- Out: the same numbers, rotated. Same shape.
+
+(Queries and keys are explained properly with attention, next. For now: they're the numbers attention uses to score how much each token should look at each other token.)
+
+### How the rotation works
+
+1. The 64 numbers are used as **32 pairs**: number 0 with number 32, 1 with 33, and so on.
+2. Each pair is a point on a flat plane, like (x, y) on a graph.
+3. Each pair turns by `angle = position x speed`.
+4. Each pair has its own **speed**. The first turns 1 radian per position, and the last only 0.0000015.
+
+Like the hands of a clock: the fast hands tell nearby tokens apart, and the slow ones tell far-apart tokens apart.
+
+Turning a point (a, b) by an angle gives:
+
+```
+new a = a * cos(angle) - b * sin(angle)
+new b = b * cos(angle) + a * sin(angle)
+```
+
+`rotate_half` turns (a, b) into (-b, a), so `x * cos + rotate_half(x) * sin` does both lines for all 32 pairs at once.
+
+### Why rotating works so well
+
+Attention scores a query against a key by multiplying them together and adding up the results (a **dot product**). If the query is turned by its position and the key by its position, the score only depends on **how far apart they are**. A word 3 tokens back scores the same at the start of the text as 200 tokens in. `test_only_the_distance_between_tokens_matters` checks exactly this.
+
+Rotating also never changes the length of a pair, so RoPE adds position without making numbers bigger or smaller.
+
+### Details that matter
+
+- **Which numbers are paired.** The original RoPE paper pairs neighbours (0 with 1, 2 with 3). Qwen's weights were trained pairing 0 with 32. Pairing them any other way gives wrong answers, even though the math still "works".
+- **Angles in float32.** bfloat16 has so few digits that it stores 1001 as 1000. Positions go up to 32,768, so the angles must be worked out in float32.
+- **Worked out once.** The angles only depend on positions, so cos and sin are worked out once per model run and shared by all 24 layers.
+- **Only queries and keys.** The values (the information that gets passed along) aren't rotated.
+
+### Results
+
+My code gives exactly the same answers as Hugging Face's, digit for digit, on CPU and GPU, in float32 and bfloat16.
+
+---
+
+## M1, part 3: attention
+
+**What it does:** attention is how tokens share information. Each token looks back at the tokens before it (and at itself), decides which ones matter, and takes a mix of their information. This is how the word "it" can pick up what "it" refers to.
+
+### Query, key and value
+
+Each token makes three lists of numbers:
+
+| Name | Meaning | Library analogy |
+|---|---|---|
+| Query | What this token is looking for | What you type into the search box |
+| Key | What this token has, so others can find it | The title on each book |
+| Value | The information this token passes on | What's inside the book |
+
+1. **Score:** for each pair of tokens, multiply the query by the key and add it all up (a dot product). A high score means "this token is useful to me".
+2. **Weights:** softmax turns each token's scores into weights that add up to 1.
+3. **Mix:** each token's output is the values, mixed by those weights.
+
+### The steps in `attention.py`
+
+| Step | What happens | Shape afterwards |
+|---|---|---|
+| 1 | Make q, k, v and split into heads | q: `[batch, 14, tokens, 64]`, k and v: `[batch, 2, tokens, 64]` |
+| 2 | Rotate q and k with RoPE | same |
+| 3 | Copy each k/v head 7 times (GQA) | k and v: `[batch, 14, tokens, 64]` |
+| 4 | Score every query against every key, divide by 8 | `[batch, 14, tokens, tokens]` |
+| 5 | Hide the future (causal mask) | same |
+| 6 | Softmax into weights | same |
+| 7 | Mix the values | `[batch, 14, tokens, 64]` |
+| 8 | Join the heads, then `o_proj` | `[batch, tokens, 896]` |
+
+### Heads
+
+The work is done 14 times side by side. Each **head** has its own 64 numbers, so different heads can look for different things, like one for grammar and one for names. `o_proj` mixes the heads' results back together.
+
+### GQA (grouped-query attention)
+
+Qwen has 14 query heads but only 2 key/value heads. Each group of 7 query heads shares one key/value head. Keys and values are 7 times smaller, which matters for the KV cache in M3. That's where the keys and values are saved, and on an 8 GB GPU memory runs out fast.
+
+`repeat_interleave` makes the copies in the right order: query heads 0-6 use key/value head 0, and 7-13 use head 1. `repeat` would give 0,1,0,1,... which is wrong.
+
+### Why divide by 8
+
+Each score adds up 64 products, so scores can get big. Big scores make softmax put almost all the weight on one token. Dividing by sqrt(64) = 8 keeps them in a good range.
+
+### The causal mask
+
+When the model writes text, later tokens don't exist yet. So token i may only look at tokens 0 to i. Scores for later tokens are set to -infinity, and softmax turns those into weights of exactly 0.
+
+A side effect: token 0 can only look at itself, so its output is just its own value. `test_first_token_only_sees_itself` checks this.
+
+### Shape tricks
+
+- **`view`** changes how numbers are grouped without moving them: `[batch, tokens, 896]` becomes `[batch, tokens, 14, 64]`.
+- **`transpose(1, 2)`** swaps two dimensions, so heads come before tokens. Then each head is its own `[tokens, 64]` block for matrix math.
+- **`@`** is matrix multiply. On 4-dimensional tensors, it does one matrix multiply per (batch, head) pair.
+
+### Results
+
+My attention gives exactly the same answers as Hugging Face's plain ("eager") version, digit for digit, on CPU and GPU, in float32 and bfloat16.
+
+**What the tests can't catch:** doing softmax in bfloat16 instead of float32. The answers are only slightly less accurate, so they stay within the test's tolerance. Small mistakes like this can add up over 24 layers, which is why M1 ends with a test of the whole model.
 
 ---
 

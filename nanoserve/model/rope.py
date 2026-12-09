@@ -9,7 +9,7 @@
 # what comes out is the same numbers rotates (same shape as x)
 
 # How the rotation works: The 64 numbers are used as 32 pairs: number i goes with number i + 32. Each pair is a point on a flat plane, 
-# and it gets turned by angle = position * speed.
+# and it gets turned by angle = position * speed. Note that the original rope paper pairs adjacent neighbors 0 w 1 2 w 3 and so on but qwen pairs this way and the math will be the same. 
 # Each pair has its own speed. The first pair turns 1 radian per position, and the last turns about 0.0000015. Like hands on a clock: fast one tell
 # nearby tokens apart, slow ones tell far apart tokens apart. 
 
